@@ -10,7 +10,6 @@ const ROOT = __dirname;
 const HTML_PATH = path.join(ROOT, 'index.html');
 const ENV_PATH = path.join(ROOT, '.env');
 
-// Đọc file .env nếu có
 if (fs.existsSync(ENV_PATH)) {
   for (const line of fs.readFileSync(ENV_PATH, 'utf8').split(/\r?\n/)) {
     const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
@@ -31,7 +30,6 @@ function sendJson(res, status, data) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store'
   });
-
   res.end(JSON.stringify(data));
 }
 
@@ -76,19 +74,16 @@ async function sendToCoze({ question, userId, conversationId }) {
 
   const apiResponse = await fetch(endpoint, {
     method: 'POST',
-
     headers: {
       'Authorization': `Bearer ${COZE_API_TOKEN}`,
       'Content-Type': 'application/json',
       'Accept': 'text/event-stream'
     },
-
     body: JSON.stringify({
       bot_id: COZE_BOT_ID,
       user_id: String(userId || 'student-demo').slice(0, 128),
       stream: true,
       auto_save_history: true,
-
       additional_messages: [
         {
           role: 'user',
@@ -99,46 +94,60 @@ async function sendToCoze({ question, userId, conversationId }) {
     })
   });
 
-  // Kiểm tra lỗi HTTP từ Coze
   if (!apiResponse.ok) {
     const detail = await apiResponse.text().catch(() => '');
 
     console.error('Coze API HTTP error:', apiResponse.status);
     console.error('Chi tiết:', detail.slice(0, 1500));
 
-    if (apiResponse.status === 401) {
-      throw new Error('Lỗi 401: Token Coze không hợp lệ hoặc đã hết hạn.');
-    }
-
-    if (apiResponse.status === 403) {
-      throw new Error('Lỗi 403: Token không có quyền truy cập Chat API hoặc bot.');
-    }
-
-    if (apiResponse.status === 404) {
-      throw new Error('Lỗi 404: Không tìm thấy Bot ID hoặc API endpoint.');
-    }
-
     throw new Error(
-      `Coze trả về lỗi HTTP ${apiResponse.status}. Xem Runtime Logs để biết chi tiết.`
+      `Coze API trả lỗi HTTP ${apiResponse.status}: ${detail.slice(0, 500)}`
     );
   }
 
-  if (!apiResponse.body) {
-    throw new Error('Coze không trả về dữ liệu phản hồi.');
+  const contentType = apiResponse.headers.get('content-type') || '';
+  const rawBody = await apiResponse.text();
+
+  console.log('===== COZE RESPONSE DEBUG =====');
+  console.log('HTTP Status:', apiResponse.status);
+  console.log('Content-Type:', contentType);
+  console.log('Response length:', rawBody.length);
+
+  if (!rawBody.trim()) {
+    throw new Error('Coze trả về phản hồi rỗng.');
   }
 
-  const reader = apiResponse.body.getReader();
-  const decoder = new TextDecoder();
-
-  let buffer = '';
   let conversation = conversationId || '';
   let chatStatus = '';
   let lastError = '';
+
   const messages = new Map();
   const answerOrder = [];
   const seenEvents = new Set();
 
-  // Xử lý từng sự kiện SSE
+  function saveAnswer(data, eventName) {
+    if (
+      data.role === 'assistant' &&
+      data.type === 'answer' &&
+      typeof data.content === 'string'
+    ) {
+      const id = data.id || `answer-${answerOrder.length}`;
+
+      if (!messages.has(id)) {
+        answerOrder.push(id);
+      }
+
+      if (eventName === 'conversation.message.completed') {
+        messages.set(id, data.content);
+      } else {
+        messages.set(
+          id,
+          (messages.get(id) || '') + data.content
+        );
+      }
+    }
+  }
+
   function processEvent(block) {
     if (!block.trim()) return;
 
@@ -164,17 +173,15 @@ async function sendToCoze({ question, userId, conversationId }) {
     try {
       data = JSON.parse(raw);
     } catch {
-      console.error('Coze trả dữ liệu không phải JSON:', raw.slice(0, 500));
+      console.error('SSE JSON parse error:', raw.slice(0, 500));
       return;
     }
 
-    // Ghi nhận tên sự kiện
-    if (eventName && !seenEvents.has(eventName)) {
+    if (eventName) {
       seenEvents.add(eventName);
       console.log('Coze event:', eventName);
     }
 
-    // Lấy conversation ID
     if (data.conversation_id) {
       conversation = data.conversation_id;
     }
@@ -183,20 +190,15 @@ async function sendToCoze({ question, userId, conversationId }) {
       chatStatus = data.status;
     }
 
-    // Phát hiện lỗi từ Coze
-    if (
-      eventName === 'conversation.chat.failed' ||
-      eventName === 'error'
-    ) {
+    if (eventName === 'error' ||
+        eventName === 'conversation.chat.failed') {
       lastError =
         data.msg ||
         data.message ||
         data.last_error?.msg ||
         JSON.stringify(data);
 
-      chatStatus = 'failed';
-
-      console.error('Coze stream error:', eventName, data);
+      console.error('Coze stream error:', lastError);
       return;
     }
 
@@ -204,91 +206,83 @@ async function sendToCoze({ question, userId, conversationId }) {
       lastError = data.last_error.msg;
     }
 
-    // Nhận nội dung câu trả lời
     if (
-      (
-        eventName === 'conversation.message.delta' ||
-        eventName === 'conversation.message.completed'
-      ) &&
-      data.role === 'assistant' &&
-      data.type === 'answer' &&
-      typeof data.content === 'string'
+      eventName === 'conversation.message.delta' ||
+      eventName === 'conversation.message.completed'
     ) {
-      const id = data.id || `answer-${answerOrder.length}`;
-
-      if (!messages.has(id)) {
-        answerOrder.push(id);
-      }
-
-      if (eventName === 'conversation.message.completed') {
-        messages.set(id, data.content);
-      } else {
-        messages.set(
-          id,
-          (messages.get(id) || '') + data.content
-        );
-      }
-    }
-
-    // Ghi nhận trạng thái hoàn thành
-    if (eventName === 'conversation.chat.completed') {
-      console.log('Coze chat completed. Status:', data.status || '');
-    }
-
-    if (eventName === 'conversation.chat.requires_action') {
-      console.log('Coze yêu cầu thêm hành động:', data);
+      saveAnswer(data, eventName);
     }
   }
 
-  // Đọc luồng dữ liệu từ Coze
-  while (true) {
-    const { value, done } = await reader.read();
-
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-
-    const blocks = buffer.split(/\r?\n\r?\n/);
-    buffer = blocks.pop() || '';
+  // Phân tích phản hồi SSE
+  if (contentType.includes('text/event-stream')) {
+    const blocks = rawBody.split(/\r\n\r\n|\n\n|\r\r/);
 
     for (const block of blocks) {
       processEvent(block);
     }
+  } else {
+    // Nếu Coze trả JSON thay vì SSE
+    console.log('Coze trả dữ liệu không phải SSE.');
+
+    try {
+      const json = JSON.parse(rawBody);
+
+      console.log('Coze JSON response:', JSON.stringify(json).slice(0, 2500));
+
+      if (json.data) {
+        const chatData = json.data;
+
+        if (chatData.conversation_id) {
+          conversation = chatData.conversation_id;
+        }
+
+        if (chatData.status) {
+          chatStatus = chatData.status;
+        }
+
+        if (chatData.last_error?.msg) {
+          lastError = chatData.last_error.msg;
+        }
+
+        if (Array.isArray(chatData.messages)) {
+          for (const message of chatData.messages) {
+            if (message.type === 'answer' && message.role === 'assistant') {
+              const id = message.id || `answer-${answerOrder.length}`;
+              answerOrder.push(id);
+              messages.set(id, message.content || '');
+            }
+          }
+        }
+      }
+
+      if (json.code && json.code !== 0) {
+        lastError = json.msg || JSON.stringify(json);
+      }
+    } catch {
+      console.error('Coze raw response:', rawBody.slice(0, 2500));
+    }
   }
 
-  buffer += decoder.decode();
-
-  if (buffer.trim()) {
-    processEvent(buffer);
-  }
-
-  // Ghép câu trả lời
   const answer = answerOrder
     .map(id => messages.get(id) || '')
     .filter(Boolean)
     .join('\n\n')
     .trim();
 
+  console.log('Các sự kiện nhận được:', [...seenEvents]);
+  console.log('Trạng thái:', chatStatus);
+  console.log('Độ dài câu trả lời:', answer.length);
+  console.log('===== END COZE RESPONSE DEBUG =====');
+
   if (!answer) {
     if (lastError) {
       throw new Error('Coze báo lỗi: ' + lastError);
     }
 
-    if (chatStatus === 'failed') {
-      throw new Error('Cuộc trò chuyện thất bại trên Coze.');
-    }
-
-    console.error(
-      'Không nhận được câu trả lời.',
-      'Các sự kiện nhận được:',
-      [...seenEvents],
-      'Trạng thái:',
-      chatStatus
-    );
-
     throw new Error(
-      'Coze đã phản hồi nhưng không tìm thấy nội dung câu trả lời. ' +
-      'Hãy kiểm tra Runtime Logs để xem các sự kiện nhận được.'
+      'Coze chưa trả về nội dung answer. ' +
+      'Hãy kiểm tra COZE RESPONSE DEBUG trong Render Logs.'
     );
   }
 
@@ -300,14 +294,12 @@ async function sendToCoze({ question, userId, conversationId }) {
   };
 }
 
-// Máy chủ website
 const server = http.createServer(async (req, res) => {
   const url = new URL(
     req.url,
     `http://${req.headers.host || 'localhost'}`
   );
 
-  // Kiểm tra trạng thái máy chủ
   if (req.method === 'GET' && url.pathname === '/api/health') {
     return sendJson(res, 200, {
       ok: true,
@@ -317,11 +309,10 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // Chat API
   if (req.method === 'POST' && url.pathname === '/api/chat') {
     if (!COZE_API_TOKEN || !COZE_BOT_ID) {
       return sendJson(res, 503, {
-        error: 'Chưa cấu hình Coze API. Hãy kiểm tra COZE_API_TOKEN và COZE_BOT_ID trên Render.'
+        error: 'Chưa cấu hình Coze API. Kiểm tra COZE_API_TOKEN và COZE_BOT_ID trên Render.'
       });
     }
 
@@ -330,9 +321,7 @@ const server = http.createServer(async (req, res) => {
     try {
       payload = await readJson(req);
     } catch (error) {
-      return sendJson(res, 400, {
-        error: error.message
-      });
+      return sendJson(res, 400, { error: error.message });
     }
 
     const question =
@@ -341,9 +330,7 @@ const server = http.createServer(async (req, res) => {
         : '';
 
     if (!question) {
-      return sendJson(res, 400, {
-        error: 'Vui lòng nhập câu hỏi.'
-      });
+      return sendJson(res, 400, { error: 'Vui lòng nhập câu hỏi.' });
     }
 
     if (question.length > 4000) {
@@ -365,19 +352,18 @@ const server = http.createServer(async (req, res) => {
       console.error('Chat request failed:', error.message);
 
       return sendJson(res, 502, {
-        error: error.message || 'Không kết nối được Coze. Vui lòng thử lại.'
+        error: error.message || 'Không kết nối được Coze.'
       });
     }
   }
 
-  // Trang chủ
   if (
     req.method === 'GET' &&
     (url.pathname === '/' || url.pathname === '/index.html')
   ) {
     if (!fs.existsSync(HTML_PATH)) {
       return sendJson(res, 500, {
-        error: 'Không tìm thấy file index.html.'
+        error: 'Không tìm thấy index.html.'
       });
     }
 
@@ -389,7 +375,6 @@ const server = http.createServer(async (req, res) => {
     return fs.createReadStream(HTML_PATH).pipe(res);
   }
 
-  // Favicon
   if (req.method === 'GET' && url.pathname === '/favicon.ico') {
     res.writeHead(204);
     return res.end();
@@ -407,5 +392,5 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log('CẢNH BÁO: Chưa cấu hình COZE_API_TOKEN.');
   }
 
-  console.log(`Bot ID hiện cấu hình: ${COZE_BOT_ID || '(chưa có)'}`);
+  console.log(`Bot ID hiện cấu hình: ${COZE_BOT_ID}`);
 });
